@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import base64
 import functools
+import importlib.util
 import io
 import itertools
 import json
@@ -644,6 +645,57 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(processor.media_call_count, 1)
         self.assertTrue(rows[0].image_data)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("tml_renderers"), "Inkling needs tml-renderers"
+    )
+    def test_image_sampler_counts_inkling2_prompts_as_the_server_does(self):
+        from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
+        from sglang.srt.multimodal.inkling2.processor import (
+            Inkling2MultimodalProcessor,
+            Inkling2Processor,
+        )
+        from sglang.srt.parser.inkling_renderer import render_inkling_messages
+        from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+
+        processor = Inkling2Processor(self.tokenizer, Inkling2ImageProcessor())
+        server = Inkling2MultimodalProcessor.__new__(Inkling2MultimodalProcessor)
+        server.image_processor = processor.image_processor
+        server.IMAGE_TOKEN_ID = IMAGE_TOKEN_ID
+        for backend in ("sglang", "sglang-oai-chat"):
+            with self.subTest(backend=backend):
+                (row,) = sample_image_requests(
+                    num_requests=1,
+                    image_count=2,
+                    input_len=8,
+                    output_len=4,
+                    range_ratio=0.0,
+                    processor=processor,
+                    image_content="blank",
+                    image_format="png",
+                    image_resolution="41x80",
+                    backend=backend,
+                    random_image_count=False,
+                )
+                if backend == "sglang":
+                    # /generate takes the ids as input_ids, as the chat route does.
+                    prompt_ids = row.prompt
+                else:
+                    content = [
+                        {"type": "image_url", "image_url": {"url": url}}
+                        for url in row.image_data
+                    ]
+                    content.append({"type": "text", "text": row.prompt})
+                    prompt_ids = render_inkling_messages(
+                        [{"role": "user", "content": content}], spec="inkling2"
+                    )
+                    text_only_ids = render_inkling_messages(
+                        [{"role": "user", "content": row.prompt}], spec="inkling2"
+                    )
+                    self.assertEqual(row.text_prompt_len, len(text_only_ids))
+                self.assertEqual(prompt_ids.count(IMAGE_TOKEN_ID), 2)
+                expanded = server.assemble(prompt_ids, row.image_data)
+                self.assertEqual(row.prompt_len, len(expanded.input_ids))
 
     def test_image_sampler_random_resolution(self):
         state = np.random.get_state()

@@ -17,6 +17,8 @@ from sglang.benchmark.datasets.common import (
     gen_mm_prompt,
 )
 from sglang.benchmark.utils import get_processor
+from sglang.srt.parser.inkling_renderer import render_inkling_messages
+from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID as INKLING_IMAGE_TOKEN_ID
 
 
 @dataclass
@@ -140,11 +142,18 @@ def create_mm_data_row(
                 for image_base64 in images_base64
             ]
             content_items.append({"type": "text", "text": text_prompt})
-        prompt_str = processor.apply_chat_template(
-            [{"role": "user", "content": content_items}],
-            add_generation_prompt=True,
-            tokenize=False,
-        )
+        if type(processor).__name__ == "Inkling2Processor":
+            # Render ids as the server does: each image becomes one negative
+            # placeholder id, which no text prompt can carry to /generate.
+            prompt_str = render_inkling_messages(
+                [{"role": "user", "content": content_items}], spec="inkling2"
+            )
+        else:
+            prompt_str = processor.apply_chat_template(
+                [{"role": "user", "content": content_items}],
+                add_generation_prompt=True,
+                tokenize=False,
+            )
     except Exception as e:
         # Note (Xinyuan): This is a workaround for an issue where some tokenizers do not support content as a list. (e.g. InternVL)
         print(f"Error applying chat template: {e}, fallback to <image> tag")
@@ -175,6 +184,16 @@ def create_mm_data_row(
             inference_mode=True,
         )
         prompt_len = result.input_ids.numel()
+    elif type(processor).__name__ == "Inkling2Processor":
+        # The server expands each placeholder id to the image's tokens.
+        prompt_len = (
+            len(prompt_str)
+            - prompt_str.count(INKLING_IMAGE_TOKEN_ID)
+            + sum(
+                processor.image_processor.count_tokens_for_image(*image.size)
+                for image in images
+            )
+        )
     else:
         prompt_len = processor(
             text=[prompt_str],
@@ -185,17 +204,24 @@ def create_mm_data_row(
 
     # Calculate text-only tokens
     try:
-        # Create text-only version of the prompt
-        text_only_prompt = processor.apply_chat_template(
-            [{"role": "user", "content": text_prompt}],
-            add_generation_prompt=True,
-            tokenize=False,
-        )
-        text_prompt_len = processor(
-            text=[text_only_prompt],
-            padding=False,
-            return_tensors="pt",
-        )["input_ids"].numel()
+        if type(processor).__name__ == "Inkling2Processor":
+            text_prompt_len = len(
+                render_inkling_messages(
+                    [{"role": "user", "content": text_prompt}], spec="inkling2"
+                )
+            )
+        else:
+            # Create text-only version of the prompt
+            text_only_prompt = processor.apply_chat_template(
+                [{"role": "user", "content": text_prompt}],
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+            text_prompt_len = processor(
+                text=[text_only_prompt],
+                padding=False,
+                return_tensors="pt",
+            )["input_ids"].numel()
     except Exception:
         # Fallback: just tokenize the text prompt directly
         tokenizer_to_use = (
